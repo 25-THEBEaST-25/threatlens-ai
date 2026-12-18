@@ -137,6 +137,10 @@ def summarize_ip_intel(ip: str, df: pd.DataFrame, settings: ThreatIntelSettings)
         score_boost += 8
         confidence_boost += 4
 
+    # Internal addresses mean nothing to external services and reveal network layout.
+    if not parsed_ip.is_global:
+        settings = replace(settings, enable_geoip=False, enable_virustotal=False, enable_abuseipdb=False)
+
     if settings.enable_geoip:
         geo_lookup = lookup_geoip(ip, settings.geoip_timeout_seconds)
         geo_result = geo_lookup or {}

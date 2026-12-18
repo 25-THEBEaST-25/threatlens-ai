@@ -268,7 +268,7 @@ Open http://localhost:8501 in your browser.
 |---|---|---|
 | `OPENAI_API_KEY` | `.streamlit/secrets.toml`, `.env` or env var | AI report generation (optional) |
 | `LIVE_LOG_PATH` | `.env` or env var | Default Live Monitor file; always readable (optional) |
-| `LIVE_LOG_DIRS` | `.env` or env var | Folders Live Monitor may read, separated by `:`. Default: the project folder and `/var/log` |
+| `LIVE_LOG_DIRS` | `.env` or env var | Folders Live Monitor may read, separated by `:`. Default: `/var/log`, plus `.log` and `.txt` files in the project folder |
 | `VT_API_KEY` | `.env` or env var | VirusTotal enrichment (optional) |
 | `ABUSEIPDB_API_KEY` | `.env` or env var | IP reputation lookups (optional) |
 
@@ -358,10 +358,10 @@ Case Dashboard
 # 🔒 Security Notes
 
 - ThreatLens AI has no login. Keep it on `localhost`, or put it behind an authenticating proxy; anyone who can open it can read the logs Live Monitor allows and use the configured API keys.
-- Live Monitor reads only the folders in `LIVE_LOG_DIRS` and refuses hidden files such as `.env`.
+- Live Monitor reads only the folders in `LIVE_LOG_DIRS` and refuses hidden files such as `.env`. It reads at most the last 10 MB of a file.
 - GeoIP is on by default and sends alerting public IPs to ip-api.com over unencrypted HTTP. Turn it off in the sidebar for sensitive investigations.
 - AI reports send alert details, including IPs and usernames, to OpenAI. Log content can try to steer the model, so verify AI conclusions against the alerts.
-- Internal networks are allowlisted by default, so attacks from private addresses raise no alerts until you clear **Trusted networks**.
+- Internal networks are allowlisted by default, so attacks from private addresses (including anything behind an internal proxy or NAT) raise no alerts until you clear **Trusted networks**.
 - Tune detection thresholds before automated blocking.
 - Maintain allowlists for trusted infrastructure.
 - Never upload logs containing passwords, tokens, API keys, or confidential customer data.

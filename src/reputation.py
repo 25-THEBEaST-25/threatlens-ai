@@ -13,6 +13,8 @@ from .secrets import get_setting
 VIRUSTOTAL_IP_URL = "https://www.virustotal.com/api/v3/ip_addresses/{ip}"
 ABUSEIPDB_CHECK_URL = "https://api.abuseipdb.com/api/v2/check"
 CACHE_TTL_SECONDS = 3600
+# Providers are untrusted input too: covers wrong types, nulls, and non-finite numbers.
+BAD_RESPONSE_ERRORS = (ValueError, TypeError, AttributeError, OverflowError, RecursionError)
 
 
 def cache_window() -> int:
@@ -34,25 +36,26 @@ def _fetch_virustotal_ip(ip: str, key: str, timeout_seconds: int, _window: int) 
             VIRUSTOTAL_IP_URL.format(ip=ip),
             headers={"x-apikey": key},
             timeout=timeout_seconds,
+            allow_redirects=False,  # a redirect would forward the API key header
         )
         response.raise_for_status()
         data = response.json()
-    except (requests.RequestException, ValueError):
-        return None
 
-    attributes = data.get("data", {}).get("attributes", {})
-    stats = attributes.get("last_analysis_stats", {})
-    if not isinstance(stats, dict):
-        return None
+        attributes = data.get("data", {}).get("attributes", {})
+        stats = attributes.get("last_analysis_stats", {})
+        if not isinstance(stats, dict):
+            return None
 
-    return {
-        "malicious": int(stats.get("malicious", 0) or 0),
-        "suspicious": int(stats.get("suspicious", 0) or 0),
-        "harmless": int(stats.get("harmless", 0) or 0),
-        "undetected": int(stats.get("undetected", 0) or 0),
-        "timeout": int(stats.get("timeout", 0) or 0),
-        "reputation": int(attributes.get("reputation", 0) or 0),
-    }
+        return {
+            "malicious": int(stats.get("malicious", 0) or 0),
+            "suspicious": int(stats.get("suspicious", 0) or 0),
+            "harmless": int(stats.get("harmless", 0) or 0),
+            "undetected": int(stats.get("undetected", 0) or 0),
+            "timeout": int(stats.get("timeout", 0) or 0),
+            "reputation": int(attributes.get("reputation", 0) or 0),
+        }
+    except (requests.RequestException, *BAD_RESPONSE_ERRORS):
+        return None
 
 
 def lookup_abuseipdb(
@@ -77,22 +80,23 @@ def _fetch_abuseipdb(
             headers={"Key": key, "Accept": "application/json"},
             params={"ipAddress": ip, "maxAgeInDays": max_age_days},
             timeout=timeout_seconds,
+            allow_redirects=False,  # a redirect would forward the API key header
         )
         response.raise_for_status()
         data = response.json()
-    except (requests.RequestException, ValueError):
-        return None
 
-    result = data.get("data")
-    if not isinstance(result, dict):
-        return None
+        result = data.get("data")
+        if not isinstance(result, dict):
+            return None
 
-    return {
-        "ipAddress": result.get("ipAddress") or ip,
-        "abuseConfidenceScore": int(result.get("abuseConfidenceScore", 0) or 0),
-        "totalReports": int(result.get("totalReports", 0) or 0),
-        "lastReportedAt": result.get("lastReportedAt") or "N/A",
-        "countryCode": result.get("countryCode") or "N/A",
-        "usageType": result.get("usageType") or "N/A",
-        "isp": result.get("isp") or "N/A",
-    }
+        return {
+            "ipAddress": result.get("ipAddress") or ip,
+            "abuseConfidenceScore": int(result.get("abuseConfidenceScore", 0) or 0),
+            "totalReports": int(result.get("totalReports", 0) or 0),
+            "lastReportedAt": result.get("lastReportedAt") or "N/A",
+            "countryCode": result.get("countryCode") or "N/A",
+            "usageType": result.get("usageType") or "N/A",
+            "isp": result.get("isp") or "N/A",
+        }
+    except (requests.RequestException, *BAD_RESPONSE_ERRORS):
+        return None

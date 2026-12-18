@@ -10,6 +10,9 @@ from .secrets import get_setting
 from .utils import PROJECT_ROOT
 
 DEFAULT_LOG_DIRS = (PROJECT_ROOT, Path("/var/log"))
+# The project folder also holds code and possibly credentials, so only logs are readable there.
+PROJECT_LOG_SUFFIXES = (".log", ".txt")
+MAX_TAIL_BYTES = 10 * 1024 * 1024
 
 
 def allowed_log_dirs() -> tuple[Path, ...]:
@@ -36,7 +39,8 @@ def resolve_log_path(path: str | Path) -> Path | None:
             root = directory.resolve()
             if resolved.is_relative_to(root):
                 hidden = any(part.startswith(".") for part in resolved.relative_to(root).parts)
-                return None if hidden else resolved
+                wrong_type = root == PROJECT_ROOT and resolved.suffix.lower() not in PROJECT_LOG_SUFFIXES
+                return None if hidden or wrong_type else resolved
     except (OSError, RuntimeError, ValueError):
         return None
     return None
@@ -44,14 +48,28 @@ def resolve_log_path(path: str | Path) -> Path | None:
 
 def read_live_log(path: str | Path, max_lines: int = 1000) -> str:
     log_path = resolve_log_path(path)
-    if log_path is None or not log_path.is_file():
+    if log_path is None:
         return ""
 
     try:
-        with log_path.open("r", encoding="utf-8", errors="ignore") as handle:
-            return "".join(deque(handle, maxlen=max_lines))
+        if not log_path.is_file():
+            return ""
+        with open(log_path, "rb", opener=_open_without_following) as handle:
+            size = handle.seek(0, os.SEEK_END)
+            start = max(0, size - MAX_TAIL_BYTES)
+            handle.seek(start)
+            data = handle.read(MAX_TAIL_BYTES)
     except OSError:
         return ""
+
+    if start:  # drop the line cut in half by the byte limit
+        data = data.partition(b"\n")[2]
+    return b"".join(deque(data.splitlines(keepends=True), maxlen=max_lines)).decode("utf-8", errors="ignore")
+
+
+def _open_without_following(path: str, flags: int) -> int:
+    # The path is already resolved, so a symlink here was swapped in after the check.
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0))
 
 
 def follow_log(path: str | Path, poll_seconds: float = 2.0, start_at_end: bool = True) -> Iterator[str]:

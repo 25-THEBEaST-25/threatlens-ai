@@ -1,3 +1,7 @@
 [server]
 # Uploads are parsed in memory; keep one file from exhausting the host (default is 200 MB).
 maxUploadSize = 50
+
+[client]
+# Show only the error type in the browser; full tracebacks stay in the server log.
+showErrorDetails = "type"

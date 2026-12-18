@@ -127,18 +127,21 @@ def _detect_success_after_failures(df: pd.DataFrame, threshold: int) -> list[dic
     auth_df = auth_df.sort_values(order)
 
     for ip, group in auth_df.groupby("ip"):
-        # Count failures since the previous success, so an earlier legitimate login
-        # from a shared address cannot hide a later compromise.
-        failure_count = 0
+        # Count failures since the same account last succeeded. Another account's login
+        # must not reset the count, or attackers could hide behind one they control.
+        total_failures = 0
+        failures_at_last_success: dict[str, int] = {}
         for event_type, event_username in zip(group["event_type"], group["username"], strict=True):
             if event_type == "AUTH_FAIL":
-                failure_count += 1
-                continue
-            if failure_count < threshold:
-                failure_count = 0
+                total_failures += 1
                 continue
 
             username = event_username if pd.notna(event_username) else "unknown user"
+            failure_count = total_failures - failures_at_last_success.get(username, 0)
+            failures_at_last_success[username] = total_failures
+            if failure_count < threshold:
+                continue
+
             alerts.append(
                 {
                     "type": "Successful Login After Failures",

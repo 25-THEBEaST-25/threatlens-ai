@@ -25,7 +25,7 @@ from src.intelligence import ThreatIntelSettings, enrich_alerts
 from src.ioc import extract_iocs, summarize_ioc_counts
 from src.monitor import allowed_log_dirs, read_live_log, resolve_log_path
 from src.reports import build_html_report, build_json_report, build_markdown_report
-from src.sanitize import csv_safe, defuse_markdown_links, escape_markdown
+from src.sanitize import csv_safe, defuse_markdown_links, escape_markdown, prompt_safe
 from src.secrets import get_setting
 from src.story import (
     build_attack_story,
@@ -41,6 +41,7 @@ except ImportError:  # pragma: no cover
 
 
 MAX_AI_ALERTS = 50
+MAX_ALERT_CARDS = 50
 AI_TIMEOUT_SECONDS = 60
 
 st.set_page_config(page_title="ThreatLens AI", layout="wide")
@@ -185,11 +186,11 @@ def get_log_text(input_mode: str) -> str | None:
         source_name = Path(live_path).name if live_path else "live log"
         if log_text:
             st.session_state["source_name"] = source_name
-            st.caption(f"Live monitoring: {live_path}")
+            st.caption(f"Live monitoring: {escape_markdown(live_path)}")
             schedule_autorefresh(refresh_seconds)
             return log_text
 
-        st.warning(f"No readable lines found for live monitor path: {live_path}")
+        st.warning(f"No readable lines found for live monitor path: {escape_markdown(live_path)}")
         schedule_autorefresh(refresh_seconds)
         return None
 
@@ -198,12 +199,12 @@ def get_log_text(input_mode: str) -> str | None:
     if uploaded_file:
         st.session_state["log_text"] = uploaded_file.read().decode("utf-8", errors="ignore")
         st.session_state["source_name"] = uploaded_file.name
-        st.success(f"Loaded {uploaded_file.name}")
+        st.success(f"Loaded {escape_markdown(uploaded_file.name)}")
 
     log_text = st.session_state.get("log_text")
     source_name = st.session_state.get("source_name")
     if log_text and source_name:
-        st.caption(f"Analyzing: {source_name}")
+        st.caption(f"Analyzing: {escape_markdown(source_name)}")
     return log_text
 
 
@@ -398,20 +399,23 @@ def render_alerts(alert_df: pd.DataFrame) -> None:
         "recommended_action",
     ]
     available_cols = [column for column in display_cols if column in filtered_alerts]
-    st.dataframe(filtered_alerts[available_cols], width="stretch", hide_index=True)
+    alert_table = csv_safe(filtered_alerts[available_cols])
+    st.dataframe(alert_table, width="stretch", hide_index=True)
 
     st.markdown("### Alert Cards")
-    for _, row in filtered_alerts.iterrows():
+    if len(filtered_alerts) > MAX_ALERT_CARDS:
+        st.caption(f"Showing the {MAX_ALERT_CARDS} highest-scoring of {len(filtered_alerts)} alerts. The table lists all of them.")
+    for _, row in filtered_alerts.head(MAX_ALERT_CARDS).iterrows():
         render_alert_card(row)
 
     if AgGrid is None:
         return
 
     st.markdown("### Click an Alert")
-    grid_options = GridOptionsBuilder.from_dataframe(filtered_alerts[available_cols])
+    grid_options = GridOptionsBuilder.from_dataframe(alert_table)
     grid_options.configure_selection(selection_mode="single", use_checkbox=True)
     grid_response = AgGrid(
-        filtered_alerts[available_cols],
+        alert_table,
         gridOptions=grid_options.build(),
         update_mode=GridUpdateMode.SELECTION_CHANGED,
         theme="alpine",
@@ -452,7 +456,7 @@ def render_alert_card(row: pd.Series) -> None:
             st.markdown("**AbuseIPDB**")
             st.write(f"Abuse Confidence Score: {int(row.get('abuse_confidence_score', 0) or 0)}")
             st.write(f"Total Reports: {int(row.get('abuse_total_reports', 0) or 0)}")
-            st.write(f"Last Reported: {row.get('abuse_last_reported', 'N/A')}")
+            st.write(f"Last Reported: {escape_markdown(row.get('abuse_last_reported', 'N/A'))}")
 
         st.markdown(f"**Evidence:** {escape_markdown(row.get('evidence', 'N/A'))}")
         st.markdown(f"**Recommended action:** {row.get('recommended_action', 'N/A')}")
@@ -482,10 +486,11 @@ def render_iocs(ioc_df: pd.DataFrame) -> None:
     if search_query:
         filtered = filtered[filtered["Indicator"].str.contains(search_query, case=False, regex=False)]
 
-    st.dataframe(filtered[["Indicator", "Type"]], width="stretch", hide_index=True)
+    ioc_table = csv_safe(filtered[["Indicator", "Type"]])
+    st.dataframe(ioc_table, width="stretch", hide_index=True)
     st.download_button(
         "Download IOCs CSV",
-        data=csv_safe(filtered[["Indicator", "Type"]]).to_csv(index=False),
+        data=ioc_table.to_csv(index=False),
         file_name="threatlens_iocs.csv",
         mime="text/csv",
     )
@@ -498,10 +503,11 @@ def render_events(df: pd.DataFrame) -> None:
     filtered = df if selected_type == "ALL" else df[df["event_type"] == selected_type]
 
     columns = ["line_no", "timestamp", "format", "event_type", "ip", "username", "endpoint", "status_code", "user_agent", "raw"]
-    st.dataframe(filtered[columns], width="stretch", hide_index=True)
+    event_table = csv_safe(filtered[columns])
+    st.dataframe(event_table, width="stretch", hide_index=True)
     st.download_button(
         "Download Parsed Events CSV",
-        data=csv_safe(filtered[columns]).to_csv(index=False),
+        data=event_table.to_csv(index=False),
         file_name="threatlens_events.csv",
         mime="text/csv",
     )
@@ -586,10 +592,11 @@ def generate_ai_report(api_key: str, alert_df: pd.DataFrame, df: pd.DataFrame) -
     top_ips_text = "\n".join(f"- {row.ip}: {row.count} events" for row in top_ips.itertuples()) or "N/A"
     alerts_text = "\n".join(
         f"- [{row.severity}] {row.type} | IP={row.ip} | MITRE={row.mitre_id} {row.mitre_name} | "
-        f"risk={row.risk_score} | confidence={row.confidence} | evidence={row.evidence} | intel={row.threat_intel}"
+        f"risk={row.risk_score} | confidence={row.confidence} | evidence={prompt_safe(row.evidence)} | "
+        f"intel={prompt_safe(row.threat_intel)}"
         for row in alert_df.head(MAX_AI_ALERTS).itertuples()
     ) or "No alerts detected by rules."
-    story_text = "\n".join(f"- {line}" for line in build_attack_story(df, alert_df))
+    story_text = "\n".join(f"- {prompt_safe(line)}" for line in build_attack_story(df, alert_df))
 
     prompt = f"""
 You are a professional SOC analyst. Generate a concise, actionable incident report.
@@ -628,7 +635,10 @@ Return sections for Executive Summary, Key Findings, Attack Narrative, Most Susp
         )
         return defuse_markdown_links(response.choices[0].message.content or "No AI response was returned.")
     except Exception as exc:  # noqa: BLE001 - surface any provider error in the UI
-        return f"AI report generation failed: {exc}"
+        # Provider messages can echo part of the API key, and this text is downloadable.
+        status = getattr(exc, "status_code", None)
+        detail = f"{type(exc).__name__}, HTTP {status}" if status else type(exc).__name__
+        return f"AI report generation failed ({detail})."
 
 
 if __name__ == "__main__":

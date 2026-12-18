@@ -1,6 +1,6 @@
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import requests
 import streamlit as st
@@ -40,6 +40,32 @@ class AppTests(unittest.TestCase):
         click(self.app, "Generate AI Report")
         self.assertFalse(self.app.exception)
         self.assertTrue(any("OPENAI_API_KEY" in error.value for error in self.app.error))
+
+    def test_ai_provider_error_does_not_leak_key_text(self):
+        click(self.app, "Run Demo Log")
+        failing = Mock()
+        failing.return_value.chat.completions.create.side_effect = RuntimeError("bad key: sk-proj-ABCD***WXYZ")
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}), patch("openai.OpenAI", failing):
+            click(self.app, "Generate AI Report")
+        self.assertFalse(self.app.exception)
+        text = " ".join(item.value for item in self.app.markdown)
+        self.assertIn("AI report generation failed (RuntimeError)", text)
+        self.assertNotIn("sk-proj", text)
+
+    def test_alert_cards_are_capped(self):
+        lines = [f"2026-01-23 10:21:01 Failed login user=a from 45.33.{i}.9" for i in range(60) for _ in range(8)]
+        self.app.session_state["log_text"] = "\n".join(lines)
+        self.app.run()
+        self.assertFalse(self.app.exception)
+        self.assertTrue(any("50 highest-scoring of 60" in caption.value for caption in self.app.caption))
+
+    def test_displayed_tables_hold_no_formulas(self):
+        # Streamlit's table toolbar exports exactly what is displayed.
+        self.app.session_state["log_text"] = '=HYPERLINK("https://e.example")\n"GET =cmd HTTP/1.1"'
+        self.app.run()
+        cells = [cell for table in self.app.dataframe for cell in table.value.astype(str).to_numpy().ravel()]
+        self.assertTrue(any("HYPERLINK" in cell for cell in cells))
+        self.assertFalse([cell for cell in cells if cell.startswith("=")])
 
     def test_live_monitor_refuses_other_files(self):
         self.app.sidebar.radio[0].set_value("Live Monitor").run()

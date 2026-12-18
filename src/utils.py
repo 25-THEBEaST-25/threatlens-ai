@@ -33,6 +33,7 @@ AUTH_FAIL_KEYWORDS = (
     "login failed",
     "authentication failure",
     "failed login",
+    "failed keyboard-interactive",
 )
 
 AUTH_SUCCESS_KEYWORDS = (
@@ -47,9 +48,14 @@ AUTH_SUCCESS_KEYWORDS = (
 
 AUTHENTICATED_REGEX = re.compile(r"(?<!not )(?<!never )\bauthenticated\b")
 
-IP_REGEX = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-IPV6_REGEX = re.compile(r"(?<![\w:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")
-SOURCE_IP_REGEX = re.compile(r"\bfrom\s+([0-9A-Fa-f:.]+)(?=[\s,;]|$)", re.IGNORECASE)
+IP_REGEX = re.compile(
+    r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})(?![\w:]|\.\d)"  # IPv6
+    r"|\b(?:\d{1,3}\.){3}\d{1,3}\b"  # IPv4
+)
+ZONE_ID_REGEX = re.compile(r"%[A-Za-z0-9._-]{1,15}\Z")
+SOURCE_IP_REGEX = re.compile(r"\bfrom\s+\[?([0-9A-Fa-f:.]+)", re.IGNORECASE)
+# Anchored to the syslog tag so text inside a username cannot imitate it.
+SSHD_LINE_REGEX = re.compile(r"^(?:[A-Z][a-z]{2}\s+\d{1,2}\s+[\d:]{8}|\d{4}-\S+)\s+\S+\s+sshd[\w-]*(?:\[\d+\])?:")
 ISO_TS_REGEX = re.compile(r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
 SYSLOG_TS_REGEX = re.compile(r"^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})")
 NGINX_TS_REGEX = re.compile(r"\[(\d{1,2}/[A-Z][a-z]{2}/\d{4}:\d{2}:\d{2}:\d{2})\s+[+-]\d{4}\]")
@@ -74,14 +80,18 @@ EVENT_TYPE_ALIASES = {
 
 
 def extract_timestamp(line: str, default_year: int | None = None) -> datetime | None:
-    match = ISO_TS_REGEX.search(line)
-    if match:
-        value = match.group(1).replace("T", " ")
-        return _parse_datetime(value, "%Y-%m-%d %H:%M:%S")
+    json_value = _load_json(line)
+    if json_value:
+        for key in ("timestamp", "@timestamp", "time", "datetime", "ts"):
+            match = ISO_TS_REGEX.match(str(json_value.get(key) or ""))
+            if match:
+                return _parse_iso(match)
 
-    match = NGINX_TS_REGEX.search(line)
+    # Check the line's own leading timestamp first: usernames and URLs later in the
+    # line are attacker-controlled and may contain a date.
+    match = ISO_TS_REGEX.match(line.lstrip(" ["))
     if match:
-        return _parse_datetime(match.group(1), "%d/%b/%Y:%H:%M:%S")
+        return _parse_iso(match)
 
     match = SYSLOG_TS_REGEX.search(line)
     if match:
@@ -91,6 +101,14 @@ def extract_timestamp(line: str, default_year: int | None = None) -> datetime | 
         if parsed and default_year is None and parsed > now + timedelta(days=1):
             return _parse_datetime(f"{now.year - 1} {match.group(1)}", "%Y %b %d %H:%M:%S")
         return parsed
+
+    match = NGINX_TS_REGEX.search(line)
+    if match:
+        return _parse_datetime(match.group(1), "%d/%b/%Y:%H:%M:%S")
+
+    match = ISO_TS_REGEX.search(line)
+    if match:
+        return _parse_iso(match)
 
     return None
 
@@ -103,13 +121,20 @@ def extract_ip(line: str) -> str | None:
             if value:
                 return value
 
-    # Auth logs put the attacker-chosen username before "from <source>", so the last
-    # "from" address is the real one. Web access logs start with the client address.
-    if not is_web_access_line(line):
-        for candidate in reversed(SOURCE_IP_REGEX.findall(line)):
-            value = normalize_ip(candidate.rstrip(".:")) or normalize_ip(candidate)
-            if value:
-                return value
+    is_sshd = bool(SSHD_LINE_REGEX.match(line))
+    if not is_sshd and is_web_access_line(line):
+        # The client address leads the line, optionally after a virtual host.
+        client = find_ips(" ".join(line.split(maxsplit=2)[:2]))
+        if client:
+            return client[0]
+
+    sources = [found[0] for token in SOURCE_IP_REGEX.findall(line) if (found := find_ips(token))]
+    if sources:
+        # sshd writes "from <source>" after the attacker-chosen username, so the last wins.
+        # Other formats are ambiguous when several appear; prefer a public address so a
+        # forged internal one cannot hide the event behind the default allowlist.
+        public = [] if is_sshd else [source for source in sources if ip_address(source).is_global]
+        return (public or sources)[-1]
 
     addresses = find_ips(line)
     return addresses[0] if addresses else None
@@ -117,26 +142,24 @@ def extract_ip(line: str) -> str | None:
 
 def find_ips(line: str) -> list[str]:
     """Return valid IPv4 and IPv6 addresses in the order they appear."""
-    matches = sorted(
-        [*IP_REGEX.finditer(line), *IPV6_REGEX.finditer(line)],
-        key=lambda match: match.start(),
-    )
-    return [value for match in matches if (value := normalize_ip(match.group(0)))]
+    return [value for match in IP_REGEX.finditer(line) if (value := normalize_ip(match.group(0)))]
 
 
 def normalize_ip(value: object) -> str | None:
     """Return the canonical address, or None.
 
-    IPv6 zone IDs ("fe80::1%eth0") may contain arbitrary text, including shell
-    syntax, so they are refused rather than passed on as part of an address.
+    Python accepts any text as an IPv6 zone ID ("fe80::1%eth0"), including shell
+    syntax, so only a plain interface name is accepted, and it is dropped.
+    IPv4-mapped IPv6 becomes IPv4 so allowlists and grouping see one address.
     """
-    text = str(value or "").strip()
+    text = ZONE_ID_REGEX.sub("", str(value or "").strip())
     if "%" in text or text == "::":
         return None
     try:
-        return str(ip_address(text))
+        address = ip_address(text)
     except ValueError:
         return None
+    return str(getattr(address, "ipv4_mapped", None) or address)
 
 
 def is_web_access_line(line: str) -> bool:
@@ -261,11 +284,11 @@ def parse_log_text(log_text: str) -> pd.DataFrame:
                 "line_no": idx + 1,
                 "timestamp": extract_timestamp(line),
                 "ip": extract_ip(line),
-                "username": extract_username(line),
+                "username": _encodable(extract_username(line)),
                 "event_type": guess_event_type(line),
-                "endpoint": find_endpoint(line),
+                "endpoint": _encodable(find_endpoint(line)),
                 "status_code": extract_status_code(line),
-                "user_agent": extract_user_agent(line),
+                "user_agent": _encodable(extract_user_agent(line)),
                 "format": detect_log_format(line),
                 "raw": line,
             }
@@ -299,6 +322,15 @@ def top_ip_counts(df: pd.DataFrame, limit: int = 5) -> pd.DataFrame:
 
 def load_text_file(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="ignore")
+
+
+def _encodable(value: str | None) -> str | None:
+    """Replace lone surrogates, which JSON escapes can produce but UTF-8 output cannot hold."""
+    return value.encode("utf-8", errors="replace").decode("utf-8") if value else value
+
+
+def _parse_iso(match: re.Match[str]) -> datetime | None:
+    return _parse_datetime(match.group(1).replace("T", " "), "%Y-%m-%d %H:%M:%S")
 
 
 def _parse_datetime(value: str, fmt: str) -> datetime | None:
