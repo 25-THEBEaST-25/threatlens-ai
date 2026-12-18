@@ -63,7 +63,7 @@ class AppTests(unittest.TestCase):
         # Streamlit's table toolbar exports exactly what is displayed.
         self.app.session_state["log_text"] = '=HYPERLINK("https://e.example")\n"GET =cmd HTTP/1.1"'
         self.app.run()
-        cells = [cell for table in self.app.dataframe for cell in table.value.astype(str).to_numpy().ravel()]
+        cells = [str(cell) for table in self.app.dataframe for cell in table.value.to_numpy().ravel()]
         self.assertTrue(any("HYPERLINK" in cell for cell in cells))
         self.assertFalse([cell for cell in cells if cell.startswith("=")])
 
