@@ -6,6 +6,8 @@ from html import escape
 
 import pandas as pd
 
+from .sanitize import escape_markdown
+
 
 def build_markdown_report(alerts_df: pd.DataFrame, total_events: int, generated_at: datetime | None = None) -> str:
     generated_at = generated_at or datetime.now()
@@ -40,9 +42,9 @@ def build_markdown_report(alerts_df: pd.DataFrame, total_events: int, generated_
                     f"- Confidence: {row['confidence']}",
                     f"- Confidence score: {row['confidence_score']}",
                     f"- Attack stage: {row['attack_stage']}",
-                    f"- Evidence: {row['evidence']}",
-                    f"- Threat intel: {row['threat_intel']}",
-                    f"- GeoIP: {row['geo_country']} / {row['geo_city']} / {row['geo_isp']}",
+                    f"- Evidence: {escape_markdown(row['evidence'])}",
+                    f"- Threat intel: {escape_markdown(row['threat_intel'])}",
+                    f"- GeoIP: {escape_markdown(row['geo_country'])} / {escape_markdown(row['geo_city'])} / {escape_markdown(row['geo_isp'])}",
                     f"- VirusTotal: malicious={row['vt_malicious']}, suspicious={row['vt_suspicious']}, harmless={row['vt_harmless']}",
                     f"- AbuseIPDB: confidence={row['abuse_confidence_score']}, reports={row['abuse_total_reports']}, last reported={row['abuse_last_reported']}",
                     f"- Recommended action: {row['recommended_action']}",
@@ -76,7 +78,7 @@ def build_html_report(summary: str, alerts_df: pd.DataFrame, top_ips_df: pd.Data
     )
 
     if not alerts_rows:
-        alerts_rows = '<tr><td colspan="10">No high-confidence threats detected.</td></tr>'
+        alerts_rows = '<tr><td colspan="11">No high-confidence threats detected.</td></tr>'
 
     top_ips_rows = "\n".join(
         f"""

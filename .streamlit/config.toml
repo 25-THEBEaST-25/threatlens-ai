@@ -1,0 +1,3 @@
+[server]
+# Uploads are parsed in memory; keep one file from exhausting the host (default is 200 MB).
+maxUploadSize = 50

@@ -121,34 +121,37 @@ def _detect_suspicious_endpoints(df: pd.DataFrame, threshold: int) -> list[dict[
 
 def _detect_success_after_failures(df: pd.DataFrame, threshold: int) -> list[dict[str, object]]:
     alerts = []
-    if "timestamp" not in df or df["timestamp"].notna().sum() == 0:
-        return alerts
-
     auth_df = df[df["event_type"].isin(["AUTH_FAIL", "AUTH_SUCCESS"]) & df["ip"].notna()].copy()
-    auth_df = auth_df.sort_values(["ip", "timestamp", "line_no"])
+    # Timestamps handle newest-first exports; without a full set, trust line order.
+    order = ["timestamp", "line_no"] if auth_df["timestamp"].notna().all() else ["line_no"]
+    auth_df = auth_df.sort_values(order)
 
     for ip, group in auth_df.groupby("ip"):
-        failures = group[group["event_type"] == "AUTH_FAIL"]
-        successes = group[group["event_type"] == "AUTH_SUCCESS"]
-        if failures.empty or successes.empty:
-            continue
+        # Count failures since the previous success, so an earlier legitimate login
+        # from a shared address cannot hide a later compromise.
+        failure_count = 0
+        for event_type, event_username in zip(group["event_type"], group["username"], strict=True):
+            if event_type == "AUTH_FAIL":
+                failure_count += 1
+                continue
+            if failure_count < threshold:
+                failure_count = 0
+                continue
 
-        first_success = successes.iloc[0]
-        prior_failures = failures[failures["line_no"] < first_success["line_no"]]
-        if len(prior_failures) >= threshold:
-            username = first_success.get("username") or "unknown user"
+            username = event_username if pd.notna(event_username) else "unknown user"
             alerts.append(
                 {
                     "type": "Successful Login After Failures",
                     "ip": ip,
-                    "evidence": f"{len(prior_failures)} failures were followed by a successful login as {username}",
-                    "score": min(100, 70 + len(prior_failures) * 3),
+                    "evidence": f"{failure_count} failures were followed by a successful login as {username}",
+                    "score": min(100, 70 + failure_count * 3),
                     "confidence_score": 93,
                     "confidence": "High",
                     "attack_stage": "Initial Access",
                     "recommended_action": "Immediately review the account session, rotate credentials, and confirm whether the login was legitimate.",
                 }
             )
+            break
 
     return alerts
 

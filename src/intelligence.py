@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from ipaddress import ip_address
 
 import pandas as pd
@@ -48,6 +48,7 @@ class ThreatIntelSettings:
     abuseipdb_timeout_seconds: int = 8
     virustotal_timeout_seconds: int = 8
     geoip_timeout_seconds: int = 5
+    max_external_lookups: int = 25
 
 
 def enrich_alerts(alert_df: pd.DataFrame, df: pd.DataFrame, settings: ThreatIntelSettings | None = None) -> pd.DataFrame:
@@ -56,7 +57,14 @@ def enrich_alerts(alert_df: pd.DataFrame, df: pd.DataFrame, settings: ThreatInte
         return attach_mitre_metadata(_ensure_alert_schema(alert_df))
 
     enriched = attach_mitre_metadata(_ensure_alert_schema(alert_df.copy()))
-    intel_by_ip = {ip: summarize_ip_intel(ip, df, settings) for ip in enriched["ip"].dropna().unique()}
+    # Lookups are sequential with multi-second timeouts, so only the highest-scoring
+    # addresses use external services; the rest still get local enrichment.
+    local_only = replace(settings, enable_geoip=False, enable_virustotal=False, enable_abuseipdb=False)
+    ranked_ips = enriched.sort_values("score", ascending=False)["ip"].dropna().unique()
+    intel_by_ip = {
+        ip: summarize_ip_intel(ip, df, settings if rank < settings.max_external_lookups else local_only)
+        for rank, ip in enumerate(ranked_ips)
+    }
     enriched["threat_intel"] = enriched["ip"].map(lambda ip: intel_by_ip.get(ip, {}).get("summary", "No enrichment available."))
     enriched["intel_tags"] = enriched["ip"].map(lambda ip: ", ".join(intel_by_ip.get(ip, {}).get("tags", [])) or "none")
     enriched["score"] = enriched.apply(lambda row: min(100, int(row["score"]) + intel_by_ip.get(row["ip"], {}).get("score_boost", 0)), axis=1)

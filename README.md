@@ -192,17 +192,21 @@ threatlens-ai/
 │   ├── config.py            # Detection thresholds and settings
 │   ├── utils.py              # Log parsing helpers
 │   ├── detectors.py          # Brute force / credential stuffing / probing detection
-│   ├── ioc.py                 # IOC extraction (IPs, hashes, URLs, etc.)
+│   ├── ioc.py                 # IOC extraction (IPs, URLs, endpoints, usernames)
 │   ├── intelligence.py     # MITRE ATT&CK mapping + alert enrichment
 │   ├── geoip.py               # GeoIP lookups
 │   ├── reputation.py       # IP reputation scoring / AbuseIPDB
 │   ├── story.py                # AI attack narrative generation
 │   ├── reports.py            # Downloadable case report generation
 │   ├── cases.py                # Case management workflow
-│   └── monitor.py            # Real-time monitoring helpers
+│   ├── monitor.py            # Live Monitor file access and tailing
+│   ├── sanitize.py           # Escaping for Markdown and CSV output
+│   └── secrets.py             # Settings from the environment or .env
 │
 ├── tests/
-│   └── test_detection.py
+│   ├── test_detection.py
+│   ├── test_security.py
+│   └── test_app.py
 ├── docs/
 │   └── screenshots/
 ├── assets/
@@ -244,10 +248,11 @@ python -m streamlit run app.py
 docker build -t threatlens-ai .
 
 # Run (no API keys — local detection only)
-docker run -p 8501:8501 threatlens-ai
+docker run -p 127.0.0.1:8501:8501 threatlens-ai
 
 # Run with optional threat-intel keys
-docker run -p 8501:8501 \
+docker run -p 127.0.0.1:8501:8501 \
+  -e OPENAI_API_KEY=your_openai_key \
   -e VT_API_KEY=your_vt_key \
   -e ABUSEIPDB_API_KEY=your_abuseipdb_key \
   threatlens-ai
@@ -261,7 +266,9 @@ Open http://localhost:8501 in your browser.
 
 | Variable | Where | Purpose |
 |---|---|---|
-| `OPENAI_API_KEY` | `.streamlit/secrets.toml` | AI report generation |
+| `OPENAI_API_KEY` | `.streamlit/secrets.toml`, `.env` or env var | AI report generation (optional) |
+| `LIVE_LOG_PATH` | `.env` or env var | Default Live Monitor file; always readable (optional) |
+| `LIVE_LOG_DIRS` | `.env` or env var | Folders Live Monitor may read, separated by `:`. Default: the project folder and `/var/log` |
 | `VT_API_KEY` | `.env` or env var | VirusTotal enrichment (optional) |
 | `ABUSEIPDB_API_KEY` | `.env` or env var | IP reputation lookups (optional) |
 
@@ -338,7 +345,8 @@ Case Dashboard
 - [x] Case workflow
 - [x] Analyst command suggestions
 - [x] MITRE ATT&CK mapping
-- [x] IOC extraction (IPs, hashes, URLs, domains)
+- [x] IOC extraction (IPv4/IPv6, URLs, endpoints, usernames)
+- [ ] File hash and domain IOC extraction
 - [x] GeoIP enrichment
 - [x] Docker support
 - [ ] Sigma Rule generation
@@ -349,6 +357,11 @@ Case Dashboard
 
 # 🔒 Security Notes
 
+- ThreatLens AI has no login. Keep it on `localhost`, or put it behind an authenticating proxy; anyone who can open it can read the logs Live Monitor allows and use the configured API keys.
+- Live Monitor reads only the folders in `LIVE_LOG_DIRS` and refuses hidden files such as `.env`.
+- GeoIP is on by default and sends alerting public IPs to ip-api.com over unencrypted HTTP. Turn it off in the sidebar for sensitive investigations.
+- AI reports send alert details, including IPs and usernames, to OpenAI. Log content can try to steer the model, so verify AI conclusions against the alerts.
+- Internal networks are allowlisted by default, so attacks from private addresses raise no alerts until you clear **Trusted networks**.
 - Tune detection thresholds before automated blocking.
 - Maintain allowlists for trusted infrastructure.
 - Never upload logs containing passwords, tokens, API keys, or confidential customer data.

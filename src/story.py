@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shlex
+
 import pandas as pd
 
 
@@ -52,12 +54,14 @@ def build_investigation_commands(alert_df: pd.DataFrame) -> list[str]:
 
     commands: list[str] = []
     for ip in alert_df["ip"].dropna().unique()[:5]:
+        # Analysts paste these into a shell; -F also stops dots matching any character.
+        pattern = f"grep -F {shlex.quote(str(ip))}"
         commands.extend(
             [
-                f"grep '{ip}' auth.log",
-                f"grep '{ip}' access.log",
-                f"last | grep '{ip}'",
-                f"journalctl -u ssh --since '24 hours ago' | grep '{ip}'",
+                f"{pattern} auth.log",
+                f"{pattern} access.log",
+                f"last | {pattern}",
+                f"journalctl -u ssh --since '24 hours ago' | {pattern}",
             ]
         )
 

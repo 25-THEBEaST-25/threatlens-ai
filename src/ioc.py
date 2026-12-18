@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import re
-from ipaddress import ip_address
 
 import pandas as pd
 
-IP_REGEX = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+from .utils import find_ips
+
 URL_REGEX = re.compile(r"\bhttps?://[^\s\"'<>]+", re.IGNORECASE)
 ENDPOINT_REGEX = re.compile(r"\b(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+([^\s\"']+)", re.IGNORECASE)
 USERNAME_PATTERNS = (
@@ -28,10 +28,8 @@ def extract_iocs(log_text: str | None = None, df: pd.DataFrame | None = None) ->
 
     if log_text:
         for line in log_text.splitlines():
-            for match in IP_REGEX.finditer(line):
-                value = match.group(0)
-                if _is_valid_ip(value):
-                    add(value, "IP Address")
+            for value in find_ips(line):
+                add(value, "IP Address")
 
             for match in URL_REGEX.finditer(line):
                 add(match.group(0), "URL")
@@ -80,11 +78,3 @@ def summarize_ioc_counts(ioc_df: pd.DataFrame) -> dict[str, int]:
         "Usernames": int(counts.get("Username", 0)),
         "URLs": int(counts.get("URL", 0)),
     }
-
-
-def _is_valid_ip(value: str) -> bool:
-    try:
-        ip_address(value)
-    except ValueError:
-        return False
-    return True

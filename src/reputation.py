@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import os
+import time
 from functools import lru_cache
 
 try:
@@ -8,17 +8,27 @@ try:
 except ImportError:  # pragma: no cover
     requests = None
 
+from .secrets import get_setting
 
 VIRUSTOTAL_IP_URL = "https://www.virustotal.com/api/v3/ip_addresses/{ip}"
 ABUSEIPDB_CHECK_URL = "https://api.abuseipdb.com/api/v2/check"
+CACHE_TTL_SECONDS = 3600
+
+
+def cache_window() -> int:
+    """Changes hourly; used as a cache key so stale results and failed lookups expire."""
+    return int(time.time() // CACHE_TTL_SECONDS)
+
+
+def lookup_virustotal_ip(ip: str, api_key: str | None = None, timeout_seconds: int = 8) -> dict[str, int] | None:
+    key = api_key or get_setting("VT_API_KEY")
+    if not key or requests is None:
+        return None
+    return _fetch_virustotal_ip(ip, key, timeout_seconds, cache_window())
 
 
 @lru_cache(maxsize=512)
-def lookup_virustotal_ip(ip: str, api_key: str | None = None, timeout_seconds: int = 8) -> dict[str, int] | None:
-    key = api_key or os.getenv("VT_API_KEY")
-    if not key or requests is None:
-        return None
-
+def _fetch_virustotal_ip(ip: str, key: str, timeout_seconds: int, _window: int) -> dict[str, int] | None:
     try:
         response = requests.get(
             VIRUSTOTAL_IP_URL.format(ip=ip),
@@ -45,17 +55,22 @@ def lookup_virustotal_ip(ip: str, api_key: str | None = None, timeout_seconds: i
     }
 
 
-@lru_cache(maxsize=512)
 def lookup_abuseipdb(
     ip: str,
     api_key: str | None = None,
     max_age_days: int = 90,
     timeout_seconds: int = 8,
 ) -> dict[str, object] | None:
-    key = api_key or os.getenv("ABUSEIPDB_API_KEY")
+    key = api_key or get_setting("ABUSEIPDB_API_KEY")
     if not key or requests is None:
         return None
+    return _fetch_abuseipdb(ip, key, max_age_days, timeout_seconds, cache_window())
 
+
+@lru_cache(maxsize=512)
+def _fetch_abuseipdb(
+    ip: str, key: str, max_age_days: int, timeout_seconds: int, _window: int
+) -> dict[str, object] | None:
     try:
         response = requests.get(
             ABUSEIPDB_CHECK_URL,
