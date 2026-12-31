@@ -8,7 +8,7 @@ Status: **Complete**
 | `requirements-dev.txt` for dev/test dependencies | Done |
 | `README.md` covering purpose, install, run, supported log formats, screenshots | Done |
 | `.env.example` documenting optional API keys | Done |
-| Tests for core detection logic (brute force, credential stuffing, IOC extraction) | Done — `tests/test_detection.py`, 8 passing tests |
+| Tests for core detection logic (brute force, credential stuffing, IOC extraction) | Done — `tests/test_detection.py`, with hostile-input and UI tests in `tests/test_security.py` and `tests/test_app.py` |
 | `Dockerfile` to run without local Python setup | Done — healthcheck verified against a live container-equivalent run |
 | Streamlit app starts without errors | Verified — clean startup, `/_stcore/health` returns `ok` |
 | CI workflow (lint/import/test) | Done — `.github/workflows/ci.yml`, passing on `main` |

@@ -8,12 +8,12 @@ try:
 except ImportError:  # pragma: no cover
     requests = None
 
+from .reputation import BAD_RESPONSE_ERRORS, cache_window
 
 IP_API_URL = "http://ip-api.com/json/{ip}"
 IP_API_FIELDS = "status,message,query,country,city,isp"
 
 
-@lru_cache(maxsize=512)
 def lookup_geoip(ip: str, timeout_seconds: int = 5) -> dict[str, str] | None:
     try:
         parsed_ip = ip_address(ip)
@@ -26,18 +26,25 @@ def lookup_geoip(ip: str, timeout_seconds: int = 5) -> dict[str, str] | None:
     if requests is None:
         return _empty_result(ip, "requests is not installed")
 
+    return _fetch_geoip(ip, timeout_seconds, cache_window())
+
+
+@lru_cache(maxsize=512)
+def _fetch_geoip(ip: str, timeout_seconds: int, _window: int) -> dict[str, str]:
     try:
         response = requests.get(
             IP_API_URL.format(ip=ip),
             params={"fields": IP_API_FIELDS},
             timeout=timeout_seconds,
+            allow_redirects=False,
         )
         response.raise_for_status()
         data = response.json()
-    except (requests.RequestException, ValueError):
+        succeeded = data.get("status") == "success"
+    except (requests.RequestException, *BAD_RESPONSE_ERRORS):
         return _empty_result(ip, "GeoIP lookup failed")
 
-    if data.get("status") != "success":
+    if not succeeded:
         return _empty_result(ip, str(data.get("message") or "GeoIP lookup failed"))
 
     return {

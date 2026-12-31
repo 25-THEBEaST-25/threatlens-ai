@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from ipaddress import ip_address
 from pathlib import Path
+from urllib.parse import unquote
 
 import pandas as pd
 
@@ -32,18 +33,29 @@ AUTH_FAIL_KEYWORDS = (
     "login failed",
     "authentication failure",
     "failed login",
+    "failed keyboard-interactive",
 )
 
 AUTH_SUCCESS_KEYWORDS = (
     "accepted password",
+    "accepted publickey",
+    "accepted keyboard-interactive",
     "login successful",
-    "authenticated",
     "success login",
     "successful login",
     "logged in",
 )
 
-IP_REGEX = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+AUTHENTICATED_REGEX = re.compile(r"(?<!not )(?<!never )\bauthenticated\b")
+
+IP_REGEX = re.compile(
+    r"(?<![\w:.])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4})(?![\w:]|\.\d)"  # IPv6
+    r"|\b(?:\d{1,3}\.){3}\d{1,3}\b"  # IPv4
+)
+ZONE_ID_REGEX = re.compile(r"%[A-Za-z0-9._-]{1,15}\Z")
+SOURCE_IP_REGEX = re.compile(r"\bfrom\s+\[?([0-9A-Fa-f:.]+)", re.IGNORECASE)
+# Anchored to the syslog tag so text inside a username cannot imitate it.
+SSHD_LINE_REGEX = re.compile(r"^(?:[A-Z][a-z]{2}\s+\d{1,2}\s+[\d:]{8}|\d{4}-\S+)\s+\S+\s+sshd[\w-]*(?:\[\d+\])?:")
 ISO_TS_REGEX = re.compile(r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})")
 SYSLOG_TS_REGEX = re.compile(r"^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})")
 NGINX_TS_REGEX = re.compile(r"\[(\d{1,2}/[A-Z][a-z]{2}/\d{4}:\d{2}:\d{2}:\d{2})\s+[+-]\d{4}\]")
@@ -68,19 +80,35 @@ EVENT_TYPE_ALIASES = {
 
 
 def extract_timestamp(line: str, default_year: int | None = None) -> datetime | None:
-    match = ISO_TS_REGEX.search(line)
+    json_value = _load_json(line)
+    if json_value:
+        for key in ("timestamp", "@timestamp", "time", "datetime", "ts"):
+            match = ISO_TS_REGEX.match(str(json_value.get(key) or ""))
+            if match:
+                return _parse_iso(match)
+
+    # Check the line's own leading timestamp first: usernames and URLs later in the
+    # line are attacker-controlled and may contain a date.
+    match = ISO_TS_REGEX.match(line.lstrip(" ["))
     if match:
-        value = match.group(1).replace("T", " ")
-        return _parse_datetime(value, "%Y-%m-%d %H:%M:%S")
+        return _parse_iso(match)
+
+    match = SYSLOG_TS_REGEX.search(line)
+    if match:
+        now = datetime.now()
+        parsed = _parse_datetime(f"{default_year or now.year} {match.group(1)}", "%Y %b %d %H:%M:%S")
+        # Syslog omits the year, so a date well in the future belongs to last year.
+        if parsed and default_year is None and parsed > now + timedelta(days=1):
+            return _parse_datetime(f"{now.year - 1} {match.group(1)}", "%Y %b %d %H:%M:%S")
+        return parsed
 
     match = NGINX_TS_REGEX.search(line)
     if match:
         return _parse_datetime(match.group(1), "%d/%b/%Y:%H:%M:%S")
 
-    match = SYSLOG_TS_REGEX.search(line)
+    match = ISO_TS_REGEX.search(line)
     if match:
-        year = default_year or datetime.now().year
-        return _parse_datetime(f"{year} {match.group(1)}", "%Y %b %d %H:%M:%S")
+        return _parse_iso(match)
 
     return None
 
@@ -89,15 +117,53 @@ def extract_ip(line: str) -> str | None:
     json_value = _load_json(line)
     if json_value:
         for key in ("src_ip", "source_ip", "client_ip", "remote_addr", "ip"):
-            value = json_value.get(key)
-            if value and _is_valid_ip(str(value)):
-                return str(value)
+            value = normalize_ip(json_value.get(key))
+            if value:
+                return value
 
-    for match in IP_REGEX.finditer(line):
-        candidate = match.group(0)
-        if _is_valid_ip(candidate):
-            return candidate
-    return None
+    is_sshd = bool(SSHD_LINE_REGEX.match(line))
+    if not is_sshd and is_web_access_line(line):
+        # The client address leads the line, optionally after a virtual host.
+        client = find_ips(" ".join(line.split(maxsplit=2)[:2]))
+        if client:
+            return client[0]
+
+    sources = [found[0] for token in SOURCE_IP_REGEX.findall(line) if (found := find_ips(token))]
+    if sources:
+        # sshd writes "from <source>" after the attacker-chosen username, so the last wins.
+        # Other formats are ambiguous when several appear; prefer a public address so a
+        # forged internal one cannot hide the event behind the default allowlist.
+        public = [] if is_sshd else [source for source in sources if ip_address(source).is_global]
+        return (public or sources)[-1]
+
+    addresses = find_ips(line)
+    return addresses[0] if addresses else None
+
+
+def find_ips(line: str) -> list[str]:
+    """Return valid IPv4 and IPv6 addresses in the order they appear."""
+    return [value for match in IP_REGEX.finditer(line) if (value := normalize_ip(match.group(0)))]
+
+
+def normalize_ip(value: object) -> str | None:
+    """Return the canonical address, or None.
+
+    Python accepts any text as an IPv6 zone ID ("fe80::1%eth0"), including shell
+    syntax, so only a plain interface name is accepted, and it is dropped.
+    IPv4-mapped IPv6 becomes IPv4 so allowlists and grouping see one address.
+    """
+    text = ZONE_ID_REGEX.sub("", str(value or "").strip())
+    if "%" in text or text == "::":
+        return None
+    try:
+        address = ip_address(text)
+    except ValueError:
+        return None
+    return str(getattr(address, "ipv4_mapped", None) or address)
+
+
+def is_web_access_line(line: str) -> bool:
+    return bool(NGINX_TS_REGEX.search(line) and HTTP_METHOD_REGEX.search(line))
 
 
 def extract_username(line: str) -> str | None:
@@ -141,7 +207,7 @@ def guess_event_type(line: str) -> str:
     lowered = line.lower()
     if any(keyword in lowered for keyword in AUTH_FAIL_KEYWORDS):
         return "AUTH_FAIL"
-    if any(keyword in lowered for keyword in AUTH_SUCCESS_KEYWORDS):
+    if any(keyword in lowered for keyword in AUTH_SUCCESS_KEYWORDS) or AUTHENTICATED_REGEX.search(lowered):
         return "AUTH_SUCCESS"
     return "OTHER"
 
@@ -153,9 +219,10 @@ def extract_status_code(line: str) -> int | None:
             value = json_value.get(key)
             if value is not None:
                 try:
-                    return int(value)
-                except (TypeError, ValueError):
+                    status = int(value)
+                except (TypeError, ValueError, OverflowError):
                     return None
+                return status if 100 <= status <= 599 else None
 
     match = STATUS_REGEX.search(line)
     if not match:
@@ -176,7 +243,7 @@ def extract_user_agent(line: str) -> str | None:
 def detect_log_format(line: str) -> str:
     if _load_json(line):
         return "json"
-    if NGINX_TS_REGEX.search(line) and HTTP_METHOD_REGEX.search(line):
+    if is_web_access_line(line):
         return "web_access"
     if "sshd" in line.lower() or SYSLOG_TS_REGEX.search(line):
         return "syslog"
@@ -188,7 +255,8 @@ def detect_log_format(line: str) -> str:
 def is_suspicious_endpoint(endpoint: str | None) -> bool:
     if not endpoint:
         return False
-    lowered = endpoint.lower()
+    # Decode twice so encoded and double-encoded traversal ("%252e%252e%252f") is caught.
+    lowered = unquote(unquote(endpoint)).lower()
     return any(keyword in lowered for keyword in SUSPICIOUS_PATH_KEYWORDS)
 
 
@@ -206,7 +274,6 @@ def risk_color(label: str) -> str:
 
 def parse_log_text(log_text: str) -> pd.DataFrame:
     events = []
-    default_year = datetime.now().year
 
     for idx, line in enumerate(log_text.splitlines()):
         if not line.strip():
@@ -215,13 +282,13 @@ def parse_log_text(log_text: str) -> pd.DataFrame:
         events.append(
             {
                 "line_no": idx + 1,
-                "timestamp": extract_timestamp(line, default_year=default_year),
+                "timestamp": extract_timestamp(line),
                 "ip": extract_ip(line),
-                "username": extract_username(line),
+                "username": _encodable(extract_username(line)),
                 "event_type": guess_event_type(line),
-                "endpoint": find_endpoint(line),
+                "endpoint": _encodable(find_endpoint(line)),
                 "status_code": extract_status_code(line),
-                "user_agent": extract_user_agent(line),
+                "user_agent": _encodable(extract_user_agent(line)),
                 "format": detect_log_format(line),
                 "raw": line,
             }
@@ -257,19 +324,20 @@ def load_text_file(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="ignore")
 
 
+def _encodable(value: str | None) -> str | None:
+    """Replace lone surrogates, which JSON escapes can produce but UTF-8 output cannot hold."""
+    return value.encode("utf-8", errors="replace").decode("utf-8") if value else value
+
+
+def _parse_iso(match: re.Match[str]) -> datetime | None:
+    return _parse_datetime(match.group(1).replace("T", " "), "%Y-%m-%d %H:%M:%S")
+
+
 def _parse_datetime(value: str, fmt: str) -> datetime | None:
     try:
         return datetime.strptime(value, fmt)
     except ValueError:
         return None
-
-
-def _is_valid_ip(value: str) -> bool:
-    try:
-        ip_address(value)
-    except ValueError:
-        return False
-    return True
 
 
 def _load_json(line: str) -> dict[str, object] | None:
@@ -278,6 +346,6 @@ def _load_json(line: str) -> dict[str, object] | None:
         return None
     try:
         value = json.loads(stripped)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # bad syntax, oversized integers, or extreme nesting
         return None
     return value if isinstance(value, dict) else None
